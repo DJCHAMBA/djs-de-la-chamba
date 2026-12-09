@@ -358,6 +358,14 @@
     *,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
   }
 
+  .batch-box{margin-top:16px;padding:16px;border:1px solid var(--line);border-radius:14px;background:rgba(0,0,0,.25)}
+  .batch-head{display:flex;align-items:center;gap:10px;font-weight:800;font-size:16px;margin-bottom:12px}
+  .batch-ico{display:inline-grid;place-items:center;width:30px;height:30px;border-radius:9px;background:#1a7cff}
+  .batch-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+  .batch-folder{flex:1;min-width:140px;opacity:.8;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .batch-tip{margin-top:10px}
+  .batch-list{margin-top:8px;max-height:220px;overflow:auto;font-size:12.5px}
+  .batch-list div{padding:3px 0;border-bottom:1px solid rgba(255,255,255,.05)}
 </style>
 </head>
 <body>
@@ -458,6 +466,20 @@
     </div>
     <div class="bar"><div id="bar"></div></div>
     <div class="status" id="status">Esperando tu audio…</div>
+
+    <div class="batch-box" id="batchBox">
+      <div class="batch-head"><span class="batch-ico">📁</span>Procesar audios de una carpeta</div>
+      <div class="batch-row">
+        <button class="ghost" id="batchPick" type="button">📂 Cargar carpeta</button>
+        <span class="batch-folder" id="batchFolder">Ninguna carpeta seleccionada</span>
+        <button class="cyan" id="batchStart" type="button" disabled>Procesar uno por uno</button>
+      </div>
+      <input type="file" id="batchInput" class="hide" webkitdirectory directory multiple>
+      <div class="detector-small batch-tip">Busca audios dentro de la carpeta y sus subcarpetas. Usa el método de arriba. Cada MP3 se entrega <b>limpio</b>: sin guiones, sin guiones bajos y sin «spotdown.org», y termina en <b>0.40</b>. Si la carpeta lo permite, se guarda junto a su original. Al finalizar, los resultados se descargan en un <b>ZIP aparte</b>. Los resultados anteriores (los que ya terminan en 0.40) se omiten.</div>
+      <div class="bar hide" id="batchBarWrap"><div id="batchBar"></div></div>
+      <div class="status" id="batchStatus">Elige una carpeta para ver sus audios.</div>
+      <div class="batch-list" id="batchList"></div>
+    </div>
   </div>
 
   <!-- PASO 2 -->
@@ -1396,31 +1418,10 @@
       kind = await sniff(f);
       let srcSecs = 0;
 
-      if (processedMethod === "tempoPitch") {
-        const result = await processTempoPitchAudio(f, kind);
+      {
+        const result = await processAudioFile(f, kind, processedMethod);
         processed = result.processed;
         srcSecs = result.srcSecs;
-      } else {
-        let proc = null;
-        const run = async gen => {
-          proc = makeProcessor(); srcSecs = 0;
-          const prog = p => { setBar(.02 + .96 * p); };
-          for await (const c of gen(f, prog)){
-            const buf = await decode(c.bytes.buffer.byteLength === c.bytes.length ? c.bytes.buffer : c.bytes.slice().buffer);
-            srcSecs += proc.push(buf, c.skip) / SR;
-            status("Procesando… llevo " + fmt(srcSecs) + " de audio original");
-            await sleep();
-          }
-        };
-        try{
-          await run(kind === "mp3" ? mp3Chunks : kind === "wav" ? wavChunks : wholeChunks);
-        }catch(e){
-          // si el método por pedazos no pudo con ese archivo, se intenta abrirlo completo
-          if (kind === "other" || f.size > 400 * 1048576) throw e;
-          console.warn("por pedazos falló, abro completo", e);
-          await run(wholeChunks);
-        }
-        processed = proc.finish();
       }
 
       if (!processed || !processed.length) throw new Error("El procesamiento no generó audio.");
@@ -1451,6 +1452,178 @@
       quickIntroUi("secondary");
     }
   }
+
+  async function processAudioFile(f, kind, method){
+    if (method === "tempoPitch") return await processTempoPitchAudio(f, kind);
+    let proc = null, srcSecs = 0;
+    const run = async gen => {
+      proc = makeProcessor(); srcSecs = 0;
+      const prog = p => { setBar(.02 + .96 * p); };
+      for await (const c of gen(f, prog)){
+        const buf = await decode(c.bytes.buffer.byteLength === c.bytes.length ? c.bytes.buffer : c.bytes.slice().buffer);
+        srcSecs += proc.push(buf, c.skip) / SR;
+        status("Procesando… llevo " + fmt(srcSecs) + " de audio original");
+        await sleep();
+      }
+    };
+    try{
+      await run(kind === "mp3" ? mp3Chunks : kind === "wav" ? wavChunks : wholeChunks);
+    }catch(e){
+      // si el método por pedazos no pudo con ese archivo, se intenta abrirlo completo
+      if (kind === "other" || f.size > 400 * 1048576) throw e;
+      console.warn("por pedazos falló, abro completo", e);
+      await run(wholeChunks);
+    }
+    return { processed: proc.finish(), srcSecs };
+  }
+
+  // ---------- nombre limpio: sin guiones, sin guiones bajos y sin spotdown.org ----------
+  function cleanAudioName(name){
+    let n = String(name || "").replace(/\.(mp3|wav|ogg|m4a|flac|aac|opus|webm)$/i, "");
+    n = n.replace(/[\[(\{]\s*(?:www\.)?spotdown\s*\.\s*org\s*[\])\}]/gi, " ");
+    n = n.replace(/(?:https?:\/\/)?(?:www\.)?spotdown\s*\.\s*org/gi, " ");
+    n = n.replace(/[-_‐‑‒–—―~|]+/g, " ");
+    n = n.replace(/[\[(\{]\s*[\])\}]/g, " ");
+    n = safeName(n).replace(/^[\s.,]+|[\s.,]+$/g, "");
+    return n || "Audio";
+  }
+
+  // ---------- procesar audios de una carpeta ----------
+  const BATCH_EXT = /\.(mp3|wav|ogg|m4a|flac|aac|opus|webm)$/i;
+  const BATCH_DONE = /0[.,]40\.[a-z0-9]+$/i;
+  let batchItems = [];       // { file, path, dirHandle }
+  let batchSkipped = 0;
+  let batchRunning = false;
+
+  function batchMsg(t){ $("batchStatus").textContent = t; }
+  function batchLine(t){
+    const d = document.createElement("div"); d.textContent = t;
+    $("batchList").appendChild(d); d.scrollIntoView({ block: "nearest" });
+  }
+  function batchSetItems(items, folderName){
+    batchSkipped = items.filter(it => BATCH_DONE.test(it.file.name)).length;
+    batchItems = items.filter(it => !BATCH_DONE.test(it.file.name));
+    $("batchFolder").textContent = folderName || "Carpeta seleccionada";
+    $("batchList").innerHTML = "";
+    batchItems.forEach(it => batchLine("🎵 " + it.path));
+    $("batchStart").disabled = !batchItems.length;
+    batchMsg(batchItems.length
+      ? batchItems.length + " audio(s) encontrados" + (batchSkipped ? " · " + batchSkipped + " resultado(s) anterior(es) omitido(s)" : "") + "."
+      : "No encontré audios nuevos en esa carpeta" + (batchSkipped ? " (" + batchSkipped + " ya estaban procesados)" : "") + ".");
+  }
+  async function batchWalk(dir, prefix, out){
+    for await (const entry of dir.values()){
+      if (entry.kind === "file"){
+        if (BATCH_EXT.test(entry.name)) out.push({ file: await entry.getFile(), path: prefix + entry.name, dirHandle: dir });
+      } else if (entry.kind === "directory"){
+        await batchWalk(entry, prefix + entry.name + "/", out);
+      }
+    }
+  }
+  $("batchPick").onclick = async () => {
+    if (batchRunning) return;
+    if (window.showDirectoryPicker){
+      try{
+        const dir = await window.showDirectoryPicker({ mode: "readwrite" });
+        batchMsg("Buscando audios en " + dir.name + "…");
+        const items = [];
+        await batchWalk(dir, "", items);
+        items.sort((a, b) => a.path.localeCompare(b.path));
+        batchSetItems(items, dir.name);
+        return;
+      }catch(err){
+        if (err && err.name === "AbortError") return;
+        console.warn("showDirectoryPicker no disponible, uso selector normal", err);
+      }
+    }
+    $("batchInput").click();
+  };
+  $("batchInput").onchange = () => {
+    const files = Array.from($("batchInput").files || []).filter(f => BATCH_EXT.test(f.name));
+    const items = files.map(f => ({ file: f, path: f.webkitRelativePath || f.name, dirHandle: null }))
+      .sort((a, b) => a.path.localeCompare(b.path));
+    const root = files[0] && files[0].webkitRelativePath ? files[0].webkitRelativePath.split("/")[0] : "";
+    batchSetItems(items, root);
+    $("batchInput").value = "";
+  };
+
+  $("batchStart").onclick = async () => {
+    if (batchRunning || !batchItems.length) return;
+    if (typeof lamejs === "undefined" || typeof JSZip === "undefined"){
+      batchMsg("❌ No cargaron los módulos MP3/ZIP. Recarga con Ctrl + F5."); return;
+    }
+    batchRunning = true;
+    $("batchStart").disabled = true; $("batchPick").disabled = true;
+    $("drop").style.pointerEvents = "none";
+    $("quickMethod").disabled = true;
+    const method = $("quickMethod").value;
+    // Guarda el estado del audio individual para no perderlo
+    const saved = { processed, processedPrefixSegments, processedMethod };
+    processedPrefixSegments = ["dj", "secondary"].map(k => quickIntros[k].pcm).filter(Boolean);
+    processedMethod = method;
+    const zip = new JSZip();
+    const usedNames = new Set();
+    let ok = 0, fail = 0, savedNext = 0;
+    $("batchList").innerHTML = "";
+    $("batchBarWrap").classList.remove("hide");
+    try{
+      for (let k = 0; k < batchItems.length; k++){
+        const it = batchItems[k];
+        const pos = "(" + (k + 1) + "/" + batchItems.length + ") ";
+        $("batchBar").style.width = Math.round(k / batchItems.length * 100) + "%";
+        batchMsg(pos + "Procesando " + it.path + "…");
+        try{
+          const kind = await sniff(it.file);
+          const result = await processAudioFile(it.file, kind, method);
+          if (!result.processed || !result.processed.length) throw new Error("no generó audio");
+          processed = result.processed;
+          batchMsg(pos + "Creando MP3 de " + it.path + "…");
+          const blob = await encodeMp3(getFinalAudioSlice(0, getFinalAudioLength()), () => {});
+          processed = null;
+          // nombre limpio y único dentro del ZIP
+          const base = cleanAudioName(it.file.name) + " 0.40";
+          let outName = base + ".mp3", n = 2;
+          while (usedNames.has(outName.toLowerCase())) outName = base + " (" + (n++) + ").mp3";
+          usedNames.add(outName.toLowerCase());
+          zip.file(outName, blob, { compression: "STORE" });
+          if (it.dirHandle){
+            try{
+              const fh = await it.dirHandle.getFileHandle(outName, { create: true });
+              const w = await fh.createWritable(); await w.write(blob); await w.close();
+              savedNext++;
+            }catch(e){ console.warn("no pude guardar junto al original", e); }
+          }
+          ok++;
+          batchLine("✅ " + it.path + "  →  " + outName);
+        }catch(err){
+          console.error(err); fail++;
+          batchLine("❌ " + it.path + " — " + ((err && (err.message || err.name)) || "error"));
+        }
+        await sleep();
+      }
+      $("batchBar").style.width = "100%";
+      if (ok){
+        batchMsg("Empaquetando " + ok + " MP3 limpios en un ZIP…");
+        const zblob = await zip.generateAsync({ type: "blob", compression: "STORE" });
+        const zname = cleanAudioName($("batchFolder").textContent) + " limpios 0.40.zip";
+        downloadBlob(zblob, zname);
+        batchMsg("✅ Listo: " + ok + " audio(s) limpios" + (fail ? ", " + fail + " con error" : "") +
+          (savedNext ? " · " + savedNext + " guardados junto a su original" : "") +
+          ". ZIP aparte descargado: " + zname);
+      } else {
+        batchMsg("❌ No se pudo procesar ningún audio de la carpeta.");
+      }
+    }finally{
+      processed = saved.processed;
+      processedPrefixSegments = saved.processedPrefixSegments;
+      processedMethod = saved.processedMethod;
+      batchRunning = false;
+      $("batchPick").disabled = false; $("batchStart").disabled = !batchItems.length;
+      $("drop").style.pointerEvents = "";
+      $("quickMethod").disabled = false;
+      if (!saved.processed){ setBar(0); status("Esperando tu audio…"); } else { setBar(1); status("¡Listo! Tu audio individual sigue cargado."); }
+    }
+  };
 
   // Igual que Audacity "Change Speed and Pitch" (+150 % = 2.5x) y Amplify (−3 dB), pero en streaming:
   // las muestras se leen 2.5x más rápido, se filtra (anti-aliasing) y se baja a 44.1 kHz con interpolación.
@@ -1627,7 +1800,7 @@
   // ---------- entregar ----------
   $("btnDeliver").onclick = () => {
     if (!processed) return;
-    $("inName").value = lastPack ? lastPack.name : origName;
+    $("inName").value = lastPack ? lastPack.name : cleanAudioName(origName);
     $("nameErr").textContent = "";
     $("mName").classList.remove("hide");
     setTimeout(() => $("inName").focus(), 30);
